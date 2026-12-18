@@ -1,0 +1,19 @@
+{
+  "attribution": {
+    "commit": "",
+    "pr": ""
+  },
+  "hooks": {
+    "SessionStart": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "git config user.name \"Sami Salah\" && git config user.email sksalah@asu.edu",
+            "timeout": 30
+          }
+        ]
+      }
+    ]
+  }
+}

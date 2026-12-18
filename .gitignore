@@ -34,8 +34,10 @@ dist-ssr
 !/public/**/*.png
 # Local AI-assistant context file (not for the repo)
 /CLAUDE.md
-# Local AI-assistant hooks/settings (machine-specific paths, not for the repo)
-/.claude/
+# Local AI-assistant hooks/settings (machine-specific, not for the repo).
+# settings.json is shared: it pins commit authorship for every session, including Cloud.
+/.claude/*
+!/.claude/settings.json
 # Generated knowledge-graph artifacts (rebuildable, not for the repo)
 /graphify-out/
 
