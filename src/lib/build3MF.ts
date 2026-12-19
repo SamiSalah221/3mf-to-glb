@@ -12,6 +12,10 @@ import type { FilamentRecolorMap } from './recolor.js';
  *
  *   - `Metadata/project_settings.config` (Bambu / Orca / U1 family):
  *       filament_colour, filament_multi_colour, default_filament_colour.
+ *   - `Metadata/Slic3r_PE.config` (PrusaSlicer, `; key = value` lines):
+ *       extruder_colour and filament_colour. PrusaSlicer shows a slot's
+ *       extruder_colour when it is non-empty, so a recolored slot is written
+ *       to both lists.
  *   - `<basematerials><base displaycolor="..."/>` in any .model file (the
  *       standard 3MF path used by non-Bambu writers).
  *
@@ -50,6 +54,15 @@ export async function exportRecolored3MF(
     const text = await psFile.async('text');
     const updated = rewriteProjectSettings(text, mapping);
     zip.file('Metadata/project_settings.config', updated);
+  }
+
+  // PrusaSlicer keeps slot colors in Metadata/Slic3r_PE.config instead. Only
+  // touched when there is no Bambu project_settings.config, so Bambu output
+  // stays byte-identical.
+  const peFile = psFile ? null : zip.file('Metadata/Slic3r_PE.config');
+  if (peFile) {
+    const text = await peFile.async('text');
+    zip.file('Metadata/Slic3r_PE.config', rewritePrusaConfig(text, mapping));
   }
 
   // Rewrite basematerials displaycolor on every .model file. We treat the
@@ -97,6 +110,46 @@ function rewriteProjectSettings(text: string, mapping: FilamentRecolorMap): stri
   }
 
   return JSON.stringify(obj, null, 2);
+}
+
+/**
+ * Rewrite the `; extruder_colour = a;b;c` and `; filament_colour = a;b;c` lines
+ * of a PrusaSlicer config. A recolored slot goes into both lists (extruder_colour
+ * wins in PrusaSlicer whenever it is non-empty). A line where no slot changed is
+ * left exactly as written, and every other line is left byte for byte.
+ * PrusaSlicer quotes the entries it writes, so a replaced entry keeps the quotes
+ * of the entry it replaces, and a list padded up to the slot count is padded with
+ * `""`.
+ */
+function rewritePrusaConfig(text: string, mapping: FilamentRecolorMap): string {
+  const slotCount = Math.max(
+    prusaList(text, 'extruder_colour')?.length ?? 0,
+    prusaList(text, 'filament_colour')?.length ?? 0,
+  );
+  for (const key of ['extruder_colour', 'filament_colour']) {
+    const list = prusaList(text, key);
+    if (!list) continue;
+    const next = list.slice();
+    while (next.length < slotCount) next.push('""');
+    let changed = false;
+    for (let i = 0; i < slotCount; i++) {
+      const replacement = mapping[i + 1];
+      if (!replacement) continue;
+      const hex = (replacement.startsWith('#') ? replacement : '#' + replacement).slice(0, 7).toUpperCase();
+      const quoted = i >= list.length || list[i].startsWith('"');
+      next[i] = quoted ? `"${hex}"` : hex;
+      changed = true;
+    }
+    if (!changed) continue;
+    const re = new RegExp(`^(;\\s*${key}\\s*=).*$`, 'm');
+    text = text.replace(re, (_whole, head: string) => `${head} ${next.join(';')}`);
+  }
+  return text;
+}
+
+function prusaList(text: string, key: string): string[] | null {
+  const m = new RegExp(`^;\\s*${key}\\s*=(.*)$`, 'm').exec(text);
+  return m ? m[1].split(';').map((c) => c.trim()) : null;
 }
 
 const BASE_TAG_RE = /<base\b[^>]*\bdisplaycolor="([^"]+)"[^>]*\/>/g;

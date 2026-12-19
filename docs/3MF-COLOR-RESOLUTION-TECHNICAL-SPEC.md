@@ -10,6 +10,7 @@
 7. [Three.js ThreeMFLoader Behavior](#7-threejs-threemfloader-behavior)
 8. [Known Issues and Edge Cases](#8-known-issues-and-edge-cases)
 9. [Practical Implications for Our Parser](#9-practical-implications-for-our-parser)
+10. [PrusaSlicer Projects](#10-prusaslicer-projects)
 
 ---
 
@@ -850,3 +851,71 @@ Where:
 - `vertexPosition`: from `<vertex x="..." y="..." z="...">` in sub-model
 
 Note: The component transform in the root model and the part matrix in model_settings.config may be redundant/overlapping. Testing with real data is needed to determine which to use.
+
+---
+
+## 10. PrusaSlicer Projects
+
+PrusaSlicer (tested on 2.9.6) writes the same TriangleSelector paint tree as
+Bambu Studio, but in different places. A PrusaSlicer archive has no plates, no
+`project_settings.config` and no `model_settings.config`. Three files carry
+what the parser needs.
+
+### 10.1 `3D/3dmodel.model`: the paint
+
+Every painted `<triangle>` carries `slic3rpe:mmu_segmentation="..."` (the
+`slic3rpe` prefix is declared on `<model>` as
+`xmlns:slic3rpe="http://schemas.slic3r.org/3mf/2017/06"`). The value is the
+same nibble-packed tree as Bambu's `paint_color` (section 6) and goes through
+the same decoder. Reading right to left: `4` is a leaf with state 1, `8` is a
+leaf with state 2, `0C` is a leaf with state 3 (the `C` nibble means "extended
+state, add the next nibble to 3"), `1C` is state 4, `2C` is state 5. State 0
+means "no paint, use the volume's extruder". A triangle with no attribute is
+unpainted. The parser reads `paint_color` first and falls back to this
+attribute.
+
+### 10.2 `Metadata/Slic3r_PE.config`: the slot colors
+
+Plain text, one `; key = value` line per setting. Two lines matter:
+
+```
+; extruder_colour = #F58231;#1F77B4;#2CA02C;...
+; filament_colour = #FF8000;#FF8000;#FF8000;...
+```
+
+PrusaSlicer shows a slot's `extruder_colour` when that entry is a non-empty
+color, and the slot's `filament_colour` otherwise. The parser applies that rule
+per slot. PrusaSlicer quotes the entries it writes (`""` for "no custom
+color", sometimes `"#FF8000"`), so quotes and spaces are stripped and only a
+real 6-digit hex counts as a color. The slot count is the longer of the two
+lists. The re-tinted 3MF
+write-back puts a recolored slot into both lists, so PrusaSlicer shows it no
+matter which one it reads.
+
+### 10.3 `Metadata/Slic3r_PE_model.config`: volumes and extruders
+
+XML. A PrusaSlicer object stores ALL its volumes in one `<mesh>`; each
+`<volume firstid="a" lastid="b">` owns the inclusive triangle index range
+`a..b`, and carries `<metadata type="volume" key="volume_type" .../>`. Only
+`ModelPart` is visible geometry; `NegativeVolume`, `ParameterModifier`,
+`SupportBlocker` and `SupportEnforcer` are skipped, like Bambu negative and
+modifier parts. A volume or object may carry `key="extruder"`; the default
+extruder for unpainted triangles (and for paint state 0) is the volume's
+extruder, else the object's, else 1, and 0 means "inherit" (the same rule as the
+Bambu `extruder="0"` fix). The volume `matrix` is already baked into the stored
+vertices and is not applied again.
+
+Files older than PrusaSlicer 2.4 have no `volume_type`; a volume marked
+`key="modifier" value="1"` is treated as not visible.
+
+Every visible triangle keeps its resolved default extruder and the whole object
+goes through the normal paint path in one pass, so `decodePaintTree`,
+`subdividePaintedTriangle` and the budget estimator are shared unchanged, the
+face budget covers the whole object, and the T-junction repair sees volumes that
+touch each other.
+The build item transform (`<item objectid="1" transform="..."/>`) places the
+object, and several items with the same `objectid` (copies) emit the object once
+per item; with no plates the parser yields one plate holding every build item,
+and `Metadata/thumbnail.png` is its thumbnail.
+
+Fixture: `samples/prusa-indx-benchy-4t.3mf`.
