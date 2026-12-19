@@ -50,11 +50,27 @@ interface ParsedMeshData {
   hasPaintData: boolean;
 }
 
+/** One `<volume>` of a PrusaSlicer object: an inclusive triangle range of the object's single mesh. */
+interface PrusaVolume {
+  first: number;     // firstid, inclusive triangle index
+  last: number;      // lastid, inclusive
+  extruder: number;  // raw; 0 = unassigned, inherit the object extruder
+  visible: boolean;  // false for negative volumes, modifiers, support blockers/enforcers
+}
+
+interface PrusaObjectMeta {
+  name: string;
+  extruder: number; // raw; 0 = unassigned (resolves to 1)
+  volumes: PrusaVolume[];
+}
+
 interface PlateInfo {
   id: number;
   name: string;
   thumbnailFile: string | null;
   objectIds: number[];
+  /** One entry per <model_instance>: which copy (instance_id) of which object sits on this plate. */
+  instances: { objectId: number; instanceId: number }[];
 }
 
 interface PartMeta {
@@ -145,6 +161,34 @@ export async function parse3MF(buffer: ArrayBuffer | Uint8Array): Promise<ParseR
     warnParse('project_settings.config unreadable, falling back to model colors', err);
   }
 
+  // 2b. PrusaSlicer writes no project_settings.config. Its slot colors live in
+  // Metadata/Slic3r_PE.config as `; key = value` lines.
+  if (filamentColors.length === 0 && !zip.file('Metadata/project_settings.config')) {
+    try {
+      const peFile = zip.file('Metadata/Slic3r_PE.config');
+      if (peFile) filamentColors = parsePrusaConfig(await peFile.async('text'));
+    } catch (err) {
+      warnParse('Slic3r_PE.config unreadable, falling back to model colors', err);
+    }
+  }
+
+  // 2c. PrusaSlicer volume table: which triangles of an object's mesh belong to
+  // which volume, and each volume's extruder. Only read for files that carry no
+  // Bambu model_settings.config, so Bambu parsing is untouched.
+  const prusaMeta = new Map<string, PrusaObjectMeta>();
+  if (!zip.file('Metadata/model_settings.config')) {
+    try {
+      const pmFile = zip.file('Metadata/Slic3r_PE_model.config');
+      if (pmFile) {
+        for (const [id, meta] of parsePrusaModelConfig(parseXmlLenient(await pmFile.async('text')))) {
+          prusaMeta.set(id, meta);
+        }
+      }
+    } catch (err) {
+      warnParse('Slic3r_PE_model.config unreadable, volumes and extruders default', err);
+    }
+  }
+
   // 3. Load model_settings.config for object/part metadata and plate assignments
   const objectMeta = new Map<string, ObjectMeta>();
   const plates: PlateInfo[] = [];
@@ -197,6 +241,7 @@ export async function parse3MF(buffer: ArrayBuffer | Uint8Array): Promise<ParseR
         let plateName = '';
         let thumbFile: string | null = null;
         const objectIds: number[] = [];
+        const instances: { objectId: number; instanceId: number }[] = [];
 
         for (let j = 0; j < plate.children.length; j++) {
           const el = plate.children[j];
@@ -209,15 +254,22 @@ export async function parse3MF(buffer: ArrayBuffer | Uint8Array): Promise<ParseR
           }
           if (el.tagName === 'model_instance') {
             const metas = el.getElementsByTagName('metadata');
+            let objectId: number | null = null;
+            let instanceId = 0;
             for (let k = 0; k < metas.length; k++) {
               if (metas[k].getAttribute('key') === 'object_id') {
-                objectIds.push(parseInt(metas[k].getAttribute('value') || '0', 10));
+                objectId = parseInt(metas[k].getAttribute('value') || '0', 10);
+                objectIds.push(objectId);
+              }
+              if (metas[k].getAttribute('key') === 'instance_id') {
+                instanceId = parseInt(metas[k].getAttribute('value') || '0', 10) || 0;
               }
             }
+            if (objectId !== null) instances.push({ objectId, instanceId });
           }
         }
 
-        plates.push({ id: plateId, name: plateName || `Plate ${plateId}`, thumbnailFile: thumbFile, objectIds });
+        plates.push({ id: plateId, name: plateName || `Plate ${plateId}`, thumbnailFile: thumbFile, objectIds, instances });
       }
     }
   } catch (err) {
@@ -247,7 +299,10 @@ export async function parse3MF(buffer: ArrayBuffer | Uint8Array): Promise<ParseR
   const pNs = 'http://schemas.microsoft.com/3dmanufacturing/production/2015/06';
 
   // Build item transforms
-  const buildTransforms = new Map<number, number[]>();
+  // One entry per <item>: PrusaSlicer writes a copy of an object as another
+  // <item> with the same objectid, so a map keeping only the last transform
+  // would collapse N copies into one.
+  const buildTransforms = new Map<number, (number[] | null)[]>();
   const buildItems = ns
     ? rootDoc.getElementsByTagNameNS(ns, 'item')
     : rootDoc.getElementsByTagName('item');
@@ -255,11 +310,15 @@ export async function parse3MF(buffer: ArrayBuffer | Uint8Array): Promise<ParseR
     const item = buildItems[i];
     const objId = parseInt(item.getAttribute('objectid') || '0', 10);
     const tStr = item.getAttribute('transform');
-    if (tStr) buildTransforms.set(objId, parseTransform(tStr));
+    const list = buildTransforms.get(objId);
+    const t = tStr ? parseTransform(tStr) : null;
+    if (list) list.push(t);
+    else buildTransforms.set(objId, [t]);
   }
 
   // Resolve each root object -> MeshChunk[]
-  const objectMeshChunks = new Map<number, MeshChunk[]>();
+  // objectId -> one chunk list per instance (copy), in build-item document order.
+  const objectMeshChunks = new Map<number, MeshChunk[][]>();
   const rootObjects = ns
     ? rootDoc.getElementsByTagNameNS(ns, 'object')
     : rootDoc.getElementsByTagName('object');
@@ -271,70 +330,81 @@ export async function parse3MF(buffer: ArrayBuffer | Uint8Array): Promise<ParseR
 
     const meta = objectMeta.get(String(objId));
     const objExtruder = meta?.extruder ?? 1;
-    const objName = meta?.name || `Object ${objId}`;
-    const buildTransform = buildTransforms.get(objId) ?? null;
+    const objName = meta?.name || prusaMeta.get(String(objId))?.name || `Object ${objId}`;
+    const instanceTransforms = buildTransforms.get(objId) ?? [null];
 
-    const chunks: MeshChunk[] = [];
+    const instanceChunks: MeshChunk[][] = [];
 
-    // Check for components (Bambu multi-file pattern)
-    const components = ns
-      ? obj.getElementsByTagNameNS(ns, 'component')
-      : obj.getElementsByTagName('component');
+    // The object is emitted once per build item (instance 0, 1, ... in document
+    // order), each through the same emit point, so a mirrored copy still gets its
+    // own winding flip.
+    for (const buildTransform of instanceTransforms) {
+      const chunks: MeshChunk[] = [];
+      // Check for components (Bambu multi-file pattern)
+      const components = ns
+        ? obj.getElementsByTagNameNS(ns, 'component')
+        : obj.getElementsByTagName('component');
 
-    if (components.length > 0) {
-      const parts = meta?.parts ?? [];
+      if (components.length > 0) {
+        const parts = meta?.parts ?? [];
 
-      for (let ci = 0; ci < components.length; ci++) {
-        const comp = components[ci];
-        const compPath = comp.getAttributeNS(pNs, 'path') || comp.getAttribute('p:path') || '';
-        const compObjId = parseInt(comp.getAttribute('objectid') || '0', 10);
+        for (let ci = 0; ci < components.length; ci++) {
+          const comp = components[ci];
+          const compPath = comp.getAttributeNS(pNs, 'path') || comp.getAttribute('p:path') || '';
+          const compObjId = parseInt(comp.getAttribute('objectid') || '0', 10);
 
-        // Bambu's <part> list mirrors this object's <component> list one to one,
-        // so the ci-th part describes the ci-th component. Matching by part id
-        // instead collapses repeated instances of the same mesh onto whichever
-        // extruder was listed last. See azerbaijan.3mf (Generic-Cube x3).
-        // Fall back to id lookup only when the two lists disagree in length.
-        const part = parts.length === components.length
-          ? parts[ci]
-          : parts.find((p) => p.id === String(compObjId));
+          // Bambu's <part> list mirrors this object's <component> list one to one,
+          // so the ci-th part describes the ci-th component. Matching by part id
+          // instead collapses repeated instances of the same mesh onto whichever
+          // extruder was listed last. See azerbaijan.3mf (Generic-Cube x3).
+          // Fall back to id lookup only when the two lists disagree in length.
+          const part = parts.length === components.length
+            ? parts[ci]
+            : parts.find((p) => p.id === String(compObjId));
 
-        // Skip negative/modifier parts (boolean cutters, not visible geometry)
-        if (part?.subtype === 'negative_part' || part?.subtype === 'modifier_part') continue;
+          // Skip negative/modifier parts (boolean cutters, not visible geometry)
+          if (part?.subtype === 'negative_part' || part?.subtype === 'modifier_part') continue;
 
-        const compTStr = comp.getAttribute('transform');
-        const compTransform = compTStr ? parseTransform(compTStr) : null;
-        const finalTransform = combineTransforms(buildTransform, compTransform);
+          const compTStr = comp.getAttribute('transform');
+          const compTransform = compTStr ? parseTransform(compTStr) : null;
+          const finalTransform = combineTransforms(buildTransform, compTransform);
 
-        // Bambu encodes "unassigned, inherit from object default" as extruder=0
-        // (e.g. Generic-Cube anchor parts on Image-to-Keychain templates).
-        // We must NOT pass 0 through — it produces filamentIndex=0 chunks that
-        // render gray and are skipped by the reactive recolor pass. See Turkey.3mf.
-        const rawPartExt = part?.extruder;
-        const partExtruder = rawPartExt && rawPartExt > 0 ? rawPartExt : objExtruder;
+          // Bambu encodes "unassigned, inherit from object default" as extruder=0
+          // (e.g. Generic-Cube anchor parts on Image-to-Keychain templates).
+          // We must NOT pass 0 through: it produces filamentIndex=0 chunks that
+          // render gray and are skipped by the reactive recolor pass. See Turkey.3mf.
+          const rawPartExt = part?.extruder;
+          const partExtruder = rawPartExt && rawPartExt > 0 ? rawPartExt : objExtruder;
 
-        const normalizedPath = compPath.startsWith('/') ? compPath.slice(1) : compPath;
-        const subDoc = compPath ? modelDocs.get(normalizedPath) : rootDoc;
+          const normalizedPath = compPath.startsWith('/') ? compPath.slice(1) : compPath;
+          const subDoc = compPath ? modelDocs.get(normalizedPath) : rootDoc;
 
-        if (subDoc) {
-          const subNs = subDoc.documentElement.namespaceURI || '';
-          const mesh = extractMesh(subDoc, compObjId, subNs);
-          if (mesh) {
-            const newChunks = buildChunksFromMesh(mesh, finalTransform, objName, partExtruder, unitToMeters);
-            chunks.push(...newChunks);
+          if (subDoc) {
+            const subNs = subDoc.documentElement.namespaceURI || '';
+            const mesh = extractMesh(subDoc, compObjId, subNs);
+            if (mesh) {
+              const newChunks = buildChunksForObjectMesh(
+                mesh, prusaMeta.get(String(compObjId)), finalTransform, objName, partExtruder, unitToMeters,
+              );
+              chunks.push(...newChunks);
+            }
           }
         }
+      } else {
+        // Direct mesh on root object
+        const mesh = extractMesh(rootDoc, objId, ns);
+        if (mesh) {
+          const newChunks = buildChunksForObjectMesh(
+            mesh, prusaMeta.get(String(objId)), buildTransform, objName, objExtruder, unitToMeters,
+          );
+          chunks.push(...newChunks);
+        }
       }
-    } else {
-      // Direct mesh on root object
-      const mesh = extractMesh(rootDoc, objId, ns);
-      if (mesh) {
-        const newChunks = buildChunksFromMesh(mesh, buildTransform, objName, objExtruder, unitToMeters);
-        chunks.push(...newChunks);
-      }
+      instanceChunks.push(chunks);
     }
 
-    if (chunks.length > 0) {
-      objectMeshChunks.set(objId, chunks);
+    if (instanceChunks.some((c) => c.length > 0)) {
+      objectMeshChunks.set(objId, instanceChunks);
     }
   }
 
@@ -374,8 +444,14 @@ export async function parse3MF(buffer: ArrayBuffer | Uint8Array): Promise<ParseR
   if (plates.length > 0) {
     for (const plateInfo of plates) {
       let meshChunks: MeshChunk[] = [];
-      for (const objId of plateInfo.objectIds) {
-        const chunks = objectMeshChunks.get(objId);
+      // Exactly the instances this plate lists, each once. Matching by object id
+      // alone would put every copy of an object on every plate that mentions it.
+      const placed = new Set<string>();
+      for (const { objectId, instanceId } of plateInfo.instances) {
+        const key = `${objectId}:${instanceId}`;
+        if (placed.has(key)) continue;
+        placed.add(key);
+        const chunks = objectMeshChunks.get(objectId)?.[instanceId];
         if (chunks) meshChunks.push(...chunks);
       }
 
@@ -387,20 +463,9 @@ export async function parse3MF(buffer: ArrayBuffer | Uint8Array): Promise<ParseR
         debugLog(`[3MF Parser] Plate ${plateInfo.id}: split by ${layerConfig.changes.length} layer color changes → ${meshChunks.length} chunks`);
       }
 
-      let thumbnailUrl: string | null = null;
-      if (plateInfo.thumbnailFile) {
-        try {
-          const thumbFile = zip.file(plateInfo.thumbnailFile);
-          // Blob + URL.createObjectURL are browser-only. In Node CLI runs we
-          // simply skip the thumbnail rather than crash the parser.
-          if (thumbFile && typeof Blob !== 'undefined' && typeof URL?.createObjectURL === 'function') {
-            const blob = await thumbFile.async('blob');
-            thumbnailUrl = URL.createObjectURL(blob);
-          }
-        } catch (err) {
-          warnParse(`plate ${plateInfo.id} thumbnail unreadable`, err);
-        }
-      }
+      const thumbnailUrl = plateInfo.thumbnailFile
+        ? await readThumbnailUrl(zip, plateInfo.thumbnailFile, `plate ${plateInfo.id}`)
+        : null;
 
       const filamentIndicesUsed = [...new Set(meshChunks.map(c => c.filamentIndex))].sort((a, b) => a - b);
 
@@ -415,11 +480,14 @@ export async function parse3MF(buffer: ArrayBuffer | Uint8Array): Promise<ParseR
   } else {
     // Single-plate fallback
     const allChunks: MeshChunk[] = [];
-    for (const chunks of objectMeshChunks.values()) allChunks.push(...chunks);
+    for (const instances of objectMeshChunks.values()) {
+      for (const chunks of instances) allChunks.push(...chunks);
+    }
     resultPlates.push({
       id: 1,
       name: 'Plate 1',
-      thumbnailUrl: null,
+      // PrusaSlicer (and other plate-less writers) store one preview here.
+      thumbnailUrl: await readThumbnailUrl(zip, 'Metadata/thumbnail.png', 'plate 1'),
       meshChunks: allChunks,
       filamentIndicesUsed: [...new Set(allChunks.map(c => c.filamentIndex))].sort((a, b) => a - b),
     });
@@ -439,6 +507,164 @@ export async function parse3MF(buffer: ArrayBuffer | Uint8Array): Promise<ParseR
 }
 
 // ---- Helpers ----
+
+/**
+ * Object URL for a thumbnail inside the archive, or null. Blob and
+ * URL.createObjectURL are browser-only, so Node CLI runs skip it rather than
+ * crash the parser.
+ */
+async function readThumbnailUrl(zip: JSZip, path: string, label: string): Promise<string | null> {
+  try {
+    const thumbFile = zip.file(path);
+    if (thumbFile && typeof Blob !== 'undefined' && typeof URL?.createObjectURL === 'function') {
+      const blob = await thumbFile.async('blob');
+      return URL.createObjectURL(blob);
+    }
+  } catch (err) {
+    warnParse(`${label} thumbnail unreadable`, err);
+  }
+  return null;
+}
+
+/**
+ * Slot colors from PrusaSlicer's `Metadata/Slic3r_PE.config` (`; key = value`
+ * lines). PrusaSlicer shows a slot's `extruder_colour` when that entry is a
+ * non-empty color and the slot's `filament_colour` otherwise. The slot count is
+ * the longer of the two lists.
+ */
+function parsePrusaConfig(text: string): string[] {
+  const value = (key: string): string[] => {
+    const m = new RegExp(`^;\\s*${key}\\s*=(.*)$`, 'm').exec(text);
+    return m ? m[1].split(';').map(cleanPrusaColor) : [];
+  };
+  const extruderColours = value('extruder_colour');
+  const filamentColours = value('filament_colour');
+  const count = Math.max(extruderColours.length, filamentColours.length);
+  const colors: string[] = [];
+  for (let i = 0; i < count; i++) {
+    const raw = extruderColours[i] || filamentColours[i];
+    colors.push(raw ? normalizeHex(raw) : '#808080');
+  }
+  return colors;
+}
+
+/**
+ * One list entry of Slic3r_PE.config. PrusaSlicer quotes entries it writes
+ * (`""` for "no custom color", sometimes `"#FF8000"`), so strip quotes and
+ * whitespace and accept only a real 6-digit hex (with or without the #).
+ * Anything else is "no color" (empty), which sends the slot to filament_colour.
+ */
+function cleanPrusaColor(entry: string): string {
+  const v = entry.replace(/["']/g, '').trim();
+  return /^#?[0-9a-fA-F]{6}$/.test(v) ? v : '';
+}
+
+/** PrusaSlicer `Slic3r_PE_model.config`: per object, its volumes' triangle ranges and extruders. */
+function parsePrusaModelConfig(doc: Document): Map<string, PrusaObjectMeta> {
+  const result = new Map<string, PrusaObjectMeta>();
+  const objects = doc.getElementsByTagName('object');
+  for (let i = 0; i < objects.length; i++) {
+    const obj = objects[i];
+    const meta: PrusaObjectMeta = { name: '', extruder: 0, volumes: [] };
+    for (let j = 0; j < obj.children.length; j++) {
+      const el = obj.children[j];
+      if (el.tagName === 'metadata') {
+        const key = el.getAttribute('key');
+        if (key === 'name') meta.name = el.getAttribute('value') || '';
+        if (key === 'extruder') meta.extruder = parseInt(el.getAttribute('value') || '0', 10) || 0;
+      } else if (el.tagName === 'volume') {
+        const vol: PrusaVolume = {
+          first: parseInt(el.getAttribute('firstid') || '0', 10),
+          last: parseInt(el.getAttribute('lastid') || '-1', 10),
+          extruder: 0,
+          visible: true,
+        };
+        for (let k = 0; k < el.children.length; k++) {
+          const m = el.children[k];
+          if (m.tagName !== 'metadata') continue;
+          const key = m.getAttribute('key');
+          const val = m.getAttribute('value') || '';
+          if (key === 'volume_type') vol.visible = val === 'ModelPart';
+          // Before PrusaSlicer 2.4 a modifier was flagged with its own key and
+          // there was no volume_type.
+          if ((key === 'modifier' || key === 'support_blocker' || key === 'support_enforcer') && val === '1') {
+            vol.visible = false;
+          }
+          if (key === 'extruder') vol.extruder = parseInt(val, 10) || 0;
+        }
+        meta.volumes.push(vol);
+      }
+    }
+    result.set(obj.getAttribute('id') || '', meta);
+  }
+  return result;
+}
+
+/**
+ * Build chunks for one object mesh. A PrusaSlicer object keeps every volume in
+ * one mesh, each owning a triangle range, so triangles are grouped by their
+ * volume's resolved extruder (volume, else object, else 1; 0 means inherit) and
+ * each group is built on its own. Triangles of non-ModelPart volumes are
+ * dropped, like Bambu negative and modifier parts. Anything else takes the
+ * normal path unchanged.
+ */
+function buildChunksForObjectMesh(
+  mesh: ParsedMeshData,
+  prusa: PrusaObjectMeta | undefined,
+  transform: number[] | null,
+  name: string,
+  defaultExtruder: number,
+  unitToMeters: number,
+): MeshChunk[] {
+  if (!prusa || prusa.volumes.length === 0) {
+    // No volume table: still honor an object-level PrusaSlicer extruder.
+    const ext = prusa && prusa.extruder > 0 ? prusa.extruder : defaultExtruder;
+    return buildChunksFromMesh(mesh, transform, name, ext, unitToMeters);
+  }
+  const objExtruder = prusa.extruder > 0 ? prusa.extruder : 1;
+  // Resolved default extruder per source triangle; 0 = no volume keeps it.
+  const resolved = new Int32Array(mesh.triangles.length);
+  const claimed = new Uint8Array(mesh.triangles.length);
+  for (const vol of prusa.volumes) {
+    const from = Math.max(0, vol.first);
+    const to = Math.min(mesh.triangles.length - 1, vol.last);
+    for (let t = from; t <= to; t++) {
+      claimed[t] = 1;
+      resolved[t] = vol.visible ? (vol.extruder > 0 ? vol.extruder : objExtruder) : 0;
+    }
+  }
+  // A triangle no volume claims is still geometry: give it the object default.
+  const triangles: TriangleParsed[] = [];
+  const defaults: number[] = [];
+  for (let t = 0; t < resolved.length; t++) {
+    const ext = claimed[t] ? resolved[t] : objExtruder;
+    if (ext === 0) continue; // non-ModelPart volume
+    triangles.push(mesh.triangles[t]);
+    defaults.push(ext);
+  }
+  const sub: ParsedMeshData = {
+    ...mesh,
+    triangles,
+    hasPaintData: triangles.some((t) => t.paintColor.length > 0),
+  };
+  if (sub.hasPaintData) {
+    // One pass over the whole object: the face budget and the T-junction repair
+    // must see every volume together, so volumes that touch stay watertight.
+    return buildChunksFromPaintData(sub, transform, name, objExtruder, unitToMeters, defaults);
+  }
+  // No paint at all: nothing is subdivided, so each extruder group stands alone.
+  const groups = new Map<number, TriangleParsed[]>();
+  for (let i = 0; i < triangles.length; i++) {
+    let g = groups.get(defaults[i]);
+    if (!g) { g = []; groups.set(defaults[i], g); }
+    g.push(triangles[i]);
+  }
+  const chunks: MeshChunk[] = [];
+  for (const [extruder, tris] of groups) {
+    chunks.push(...buildChunksFromMesh({ ...sub, triangles: tris }, transform, name, extruder, unitToMeters));
+  }
+  return chunks;
+}
 
 function parseSourceUnit(raw: string | null | undefined): SourceUnit {
   // 3MF spec: the <model unit> attribute is optional and defaults to
@@ -592,6 +818,7 @@ function buildChunksFromPaintData(
   name: string,
   defaultExtruder: number,
   unitToMeters: number,
+  triDefaults?: number[],
 ): MeshChunk[] {
   // Raw leaf state -> flat vertex index triples. Flat number[] rather than
   // objects because painted files reach ~100k source triangles (kuwait, sea)
@@ -640,13 +867,35 @@ function buildChunksFromPaintData(
     }
   }
 
-  for (const tri of mesh.triangles) {
+  // PrusaSlicer objects hold several volumes in one mesh, each with its own
+  // default extruder for state 0 (inherit). `triDefaults` (parallel to
+  // mesh.triangles) carries that per triangle. Faces are then collected per
+  // default, but folded into ONE map under composite keys before the
+  // T-junction repair, so repair still sees the whole object. Without
+  // `triDefaults` (every Bambu file) this is the plain single-map path.
+  const perDefault = triDefaults ? new Map<number, Map<number, number[]>>() : null;
+  for (let ti = 0; ti < mesh.triangles.length; ti++) {
+    const tri = mesh.triangles[ti];
+    let out = byState;
+    if (perDefault && triDefaults) {
+      let m = perDefault.get(triDefaults[ti]);
+      if (!m) { m = new Map(); perDefault.set(triDefaults[ti], m); }
+      out = m;
+    }
     const tree = tri.paintColor ? decodePaintTree(tri.paintColor) : null;
     if (!tree) {
-      pushFace(byState, 0, tri.v1, tri.v2, tri.v3);
+      pushFace(out, 0, tri.v1, tri.v2, tri.v3);
       continue;
     }
-    subdividePaintedTriangle(tri.v1, tri.v2, tri.v3, tree, mesh.vertices, midCache, byState, minFeature);
+    subdividePaintedTriangle(tri.v1, tri.v2, tri.v3, tree, mesh.vertices, midCache, out, minFeature);
+  }
+  const groupDefaults: number[] = [];
+  if (perDefault) {
+    for (const [dflt, m] of perDefault) {
+      const g = groupDefaults.length;
+      groupDefaults.push(dflt);
+      for (const [state, indices] of m) byState.set(g * PAINT_GROUP_STRIDE + state, indices);
+    }
   }
 
   // Each source triangle was subdivided independently, so a triangle that split
@@ -658,8 +907,10 @@ function buildChunksFromPaintData(
 
   // Leaf state 0 means "inherit", which resolves to the part/object extruder.
   const byExtruder = new Map<number, number[]>();
-  for (const [state, indices] of byState) {
-    const extruder = state > 0 ? state : defaultExtruder;
+  for (const [key, indices] of byState) {
+    const state = perDefault ? key % PAINT_GROUP_STRIDE : key;
+    const dflt = perDefault ? groupDefaults[Math.floor(key / PAINT_GROUP_STRIDE)] : defaultExtruder;
+    const extruder = state > 0 ? state : dflt;
     const existing = byExtruder.get(extruder);
     if (!existing) {
       byExtruder.set(extruder, indices);
@@ -677,6 +928,9 @@ function buildChunksFromPaintData(
   }
   return chunks;
 }
+
+/** Composite-key stride for per-volume-default groups (paint states stay far below this). */
+const PAINT_GROUP_STRIDE = 1 << 16;
 
 function pushFace(groups: Map<number, number[]>, state: number, a: number, b: number, c: number): void {
   let list = groups.get(state);
@@ -1323,7 +1577,10 @@ function extractMesh(doc: Document, objectId: number, ns: string): ParsedMeshDat
 
       // Bambu paint_color: per-face extruder painting, decoded lazily so the
       // subdivision pass can read the tree geometry, not just a summary state.
-      const paintColor = t.getAttribute('paint_color') || '';
+      // PrusaSlicer writes the same TriangleSelector encoding as
+      // slic3rpe:mmu_segmentation.
+      const paintColor =
+        t.getAttribute('paint_color') || t.getAttribute('slic3rpe:mmu_segmentation') || '';
       if (paintColor.length > 0) hasPaintData = true;
 
       triangles.push({

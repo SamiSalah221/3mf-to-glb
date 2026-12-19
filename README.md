@@ -13,7 +13,8 @@ AR, and export GLB / USDZ / OBJ / a re-tinted `.3mf`. The same is true of
 sliced G-code: open a `.gcode` and you get the part as it will actually
 print, every bead and every layer line, as a GLB or OBJ you can recolor,
 view in AR, and ship. Works with any Bambu Studio, OrcaSlicer, or Snapmaker
-U1 file; they share the same on-disk encoding. 100% client-side,
+U1 file (they share the same on-disk encoding), and with painted
+multi-material PrusaSlicer projects. 100% client-side,
 MIT-licensed, no telemetry.**
 
 [![Live demo](https://img.shields.io/badge/demo-live-2ea44f?style=for-the-badge)](https://samisalah221.github.io/3mf-to-glb/)
@@ -101,7 +102,7 @@ before you make it.
 ## Features
 
 - **Decodes the proprietary per-face paint extension** used by Bambu Studio,
-  OrcaSlicer, and Snapmaker U1: a nibble-packed recursive
+  OrcaSlicer, Snapmaker U1, and PrusaSlicer: a nibble-packed recursive
   triangle-subdivision tree, reverse-engineered and
   [fully documented](./docs/3MF-COLOR-RESOLUTION-TECHNICAL-SPEC.md).
 - **Rebuilds painted geometry exactly, rather than approximating it.** Each
@@ -177,6 +178,11 @@ before you make it.
   re-slices in its original print-bed layout.
 - **Works across the Bambu / OrcaSlicer / Snapmaker U1 family.** Same `paint_color`
   encoding, same plate/object model, no per-vendor branching in the parser.
+- **Opens painted PrusaSlicer projects too.** PrusaSlicer writes the same
+  paint tree as `slic3rpe:mmu_segmentation`, keeps its slot colors in
+  `Metadata/Slic3r_PE.config`, and its per-object volumes in
+  `Metadata/Slic3r_PE_model.config`. All three are read, and a re-tinted
+  `.3mf` writes the new colors back to `Slic3r_PE.config`.
 - **100% client-side.** Pure static site, no backend, no telemetry. Works
   offline after first load.
 
@@ -464,7 +470,8 @@ Already shipped:
   per-zone color picker, and live recoloring. Tone-mapping and Environment
   IBL pinned off so the picked hex is the rendered hex.
 - Reverse-engineered decoder for the Bambu / OrcaSlicer / Snapmaker U1
-  `paint_color` per-face subdivision tree. Full spec at
+  `paint_color` per-face subdivision tree (PrusaSlicer's
+  `slic3rpe:mmu_segmentation` uses the same encoding). Full spec at
   [`docs/3MF-COLOR-RESOLUTION-TECHNICAL-SPEC.md`](./docs/3MF-COLOR-RESOLUTION-TECHNICAL-SPEC.md).
 - Layer-mode coloring via Z-plane triangle clipping. Covers Snapmaker U1
   Full Spectrum gradients and Bambu's MultiAsSingle mode without a slicer.
