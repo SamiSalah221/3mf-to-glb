@@ -65,7 +65,7 @@ function eulerDegToQuat(x: number, y: number, z: number): RotationQuat {
 }
 
 /**
- * Parse any supported file: a design `.3mf`, or sliced G-code (`.gcode`, or a
+ * Parse any supported file: a design `.3mf`, or sliced G-code (`.gcode`, `.bgcode`, or a
  * `.gcode.3mf` plate export) whose geometry is built from the toolpath (the
  * as-printed model, every bead and layer line).
  */

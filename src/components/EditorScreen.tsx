@@ -24,7 +24,7 @@ function SheetCaption() {
   const printed = parseResult?.sourceKind === 'gcode';
   return (
     <Caps>
-      {printed ? 'Press proof (.gcode)' : 'Design proof (.3mf)'} · {zones} color zone{zones === 1 ? '' : 's'}
+      {printed ? `Press proof (${parseResult?.printInfo?.binary ? '.bgcode' : '.gcode'})` : 'Design proof (.3mf)'} · {zones} color zone{zones === 1 ? '' : 's'}
     </Caps>
   );
 }

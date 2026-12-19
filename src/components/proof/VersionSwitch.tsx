@@ -36,7 +36,7 @@ export function VersionSwitch({ compact = false }: { compact?: boolean }) {
   if (!missing) return null;
   return (
     <FilePickButton
-      accept={missing === 'printed' ? '.gcode,.3mf' : '.3mf'}
+      accept={missing === 'printed' ? '.gcode,.bgcode,.3mf' : '.3mf'}
       onPick={(files) => void add(files[0])}
       disabled={busy !== null}
       className={`${h} px-3 flex items-center gap-2 border border-dashed border-line3 text-tx hover:border-tx text-[12px] font-medium transition-colors disabled:opacity-60`}

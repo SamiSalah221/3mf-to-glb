@@ -138,11 +138,11 @@ export function ProofTicket({ onStep }: { onStep: (s: Step) => void }) {
           </span>
           <span className="text-[14px] text-tx2 leading-relaxed">
             {missing === 'printed'
-              ? 'Open the sliced G-code of this part (.gcode or .gcode.3mf) to see it as it will print, every layer line included, next to the design.'
+              ? 'Open the sliced G-code of this part (.gcode, .bgcode or .gcode.3mf) to see it as it will print, every layer line included, next to the design.'
               : 'Open the design .3mf this G-code was sliced from to compare the two.'}
           </span>
           <FilePickButton
-            accept={missing === 'printed' ? '.gcode,.3mf' : '.3mf'}
+            accept={missing === 'printed' ? '.gcode,.bgcode,.3mf' : '.3mf'}
             onPick={(files) => void add(files[0])}
             disabled={busy !== null}
             className={`${SECONDARY} w-full`}

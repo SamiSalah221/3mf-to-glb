@@ -54,10 +54,10 @@ function parseRotation(raw: string): [number, number, number] {
 const HELP = `3mf-to-glb: convert a multi-color 3MF, or sliced G-code, to GLB or OBJ
 
 Usage:
-  3mf-to-glb <input.3mf | input.gcode | input.gcode.3mf> [-o output.glb]
+  3mf-to-glb <input.3mf | input.gcode | input.bgcode | input.gcode.3mf> [-o output.glb]
              [--plate N] [--recolor "1=#hex,2=#hex"] [--pivot MODE] [--rotation "x,y,z"]
 
-  A sliced .gcode / .gcode.3mf gives the as-printed model: a bead of plastic
+  A sliced .gcode / .bgcode / .gcode.3mf gives the as-printed model: a bead of plastic
   swept along every extruding move, so every layer line is the real one.
 
 Options:
@@ -158,13 +158,13 @@ async function main(): Promise<number> {
 
   const inputPath = resolve(args.input);
   const ext = extname(inputPath).toLowerCase();
-  if (ext !== '.3mf' && ext !== '.gcode') {
-    process.stderr.write(`warning: input does not have a .3mf or .gcode extension: ${inputPath}\n`);
+  if (ext !== '.3mf' && ext !== '.gcode' && ext !== '.bgcode') {
+    process.stderr.write(`warning: input does not have a .3mf, .gcode or .bgcode extension: ${inputPath}\n`);
   }
 
   const output =
     args.output ||
-    inputPath.replace(/(\.gcode)?\.3mf$|\.gcode$/i, '') + '.glb' ||
+    inputPath.replace(/(\.gcode)?\.3mf$|\.b?gcode$/i, '') + '.glb' ||
     basename(inputPath, extname(inputPath)) + '.glb';
 
   const buf = await readFile(inputPath);

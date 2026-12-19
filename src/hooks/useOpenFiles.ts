@@ -5,7 +5,7 @@ import { isGcodeFile } from '../lib/parseGcode';
 import { parseGcodeInWorker } from '../workers/parseGcodeInWorker';
 import type { ParseResult } from '../types';
 
-/** Read one file as a design (.3mf) or a print (.gcode / .gcode.3mf). */
+/** Read one file as a design (.3mf) or a print (.gcode / .bgcode / .gcode.3mf). */
 export async function parseAnyFile(file: File): Promise<ParseResult> {
   const buffer = await file.arrayBuffer();
   return (await isGcodeFile(buffer)) ? parseGcodeInWorker(buffer) : parse3MF(buffer);
@@ -62,7 +62,7 @@ export function useAddVersion() {
         const buffer = await file.arrayBuffer();
         const gcode = await isGcodeFile(buffer);
         if ((missing === 'printed') !== gcode) {
-          throw new Error(missing === 'printed' ? 'Pick a sliced .gcode or .gcode.3mf.' : 'Pick the design .3mf.');
+          throw new Error(missing === 'printed' ? 'Pick a sliced .gcode, .bgcode or .gcode.3mf.' : 'Pick the design .3mf.');
         }
         setBusy(gcode ? 'Building the press proof…' : 'Reading the design…');
         addVersion(gcode ? await parseGcodeInWorker(buffer) : await parse3MF(buffer));

@@ -23,7 +23,7 @@ export function useExportActions() {
 
   const isGcode = useAppStore((s) => s.parseResult?.sourceKind === 'gcode');
   const baseName = isGcode
-    ? (file?.name.replace(/(\.gcode)?\.3mf$|\.gcode$/i, '') ?? 'model') + '-as-printed'
+    ? (file?.name.replace(/(\.gcode)?\.3mf$|\.b?gcode$/i, '') ?? 'model') + '-as-printed'
     : (file?.name.replace(/\.3mf$/i, '') ?? 'model') + '-recolored';
 
   const handleExportGLB = async () => {

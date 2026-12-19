@@ -11,6 +11,7 @@ import JSZip from 'jszip';
 import type { FilamentSlot, ParseResult, Plate } from '../types/index.js';
 import { UNIT_TO_METERS } from '../types/index.js';
 import { readGcode } from './gcode/readGcode.js';
+import { isBgcode, readBgcode, type BgcodeThumbnail } from './gcode/readBgcode.js';
 import { buildBeadChunks, type BeadOptions, type FidelityTier } from './gcode/beads.js';
 
 export type { BeadOptions, GcodeDetail } from './gcode/beads.js';
@@ -32,14 +33,10 @@ function isZip(b: Uint8Array): boolean {
   return b.length > 3 && b[0] === 0x50 && b[1] === 0x4b && b[2] === 0x03 && b[3] === 0x04;
 }
 
-function isBinaryGcode(b: Uint8Array): boolean {
-  return b.length > 3 && b[0] === 0x47 && b[1] === 0x43 && b[2] === 0x44 && b[3] === 0x45; // "GCDE"
-}
-
 /** True when the bytes are G-code text, binary G-code, or a zip holding sliced plate G-code. */
 export async function isGcodeFile(buffer: ArrayBuffer | Uint8Array): Promise<boolean> {
   const bytes = buffer instanceof Uint8Array ? buffer : new Uint8Array(buffer);
-  if (isBinaryGcode(bytes)) return true;
+  if (isBgcode(bytes)) return true;
   if (isZip(bytes)) {
     const zip = await JSZip.loadAsync(bytes);
     const names = Object.keys(zip.files);
@@ -64,20 +61,40 @@ export interface ParseGcodeOptions extends BeadOptions {
   onProgress?: (message: string) => void;
 }
 
-/** Parse sliced G-code (plain .gcode, or every plate of a .gcode.3mf). */
+/** The biggest PNG among a binary G-code file's thumbnails (the others are small icons or formats the browser cannot show). */
+function pickPngThumbnail(thumbs: BgcodeThumbnail[]): BgcodeThumbnail | null {
+  let best: BgcodeThumbnail | null = null;
+  for (const t of thumbs) {
+    if (t.format === 'png' && (!best || t.width * t.height > best.width * best.height)) best = t;
+  }
+  return best;
+}
+
+/** Parse sliced G-code (plain .gcode, binary .bgcode, or every plate of a .gcode.3mf). */
 export async function parseGcode(
   buffer: ArrayBuffer | Uint8Array,
   opts: ParseGcodeOptions = {},
 ): Promise<ParseResult> {
   const bytes = buffer instanceof Uint8Array ? buffer : new Uint8Array(buffer);
-  if (isBinaryGcode(bytes)) {
-    throw new Error('Binary G-code (.bgcode) is not supported. Turn off binary G-code in the slicer and export again.');
-  }
-
   // Each plate's text is decoded only when its turn comes and released after
   // readGcode, so a multi-plate archive never holds every plate's text at once.
-  const sources: { id: number; name: string; text: () => Promise<string>; thumb: JSZip.JSZipObject | null }[] = [];
-  if (isZip(bytes)) {
+  let binary = false;
+  const sources: { id: number; name: string; text: () => Promise<string>; thumb: (() => Promise<Blob | null>) | null }[] = [];
+  if (isBgcode(bytes)) {
+    binary = true;
+    // One plate per file. The thumbnails come out of the same decode as the text.
+    let pngThumb: BgcodeThumbnail | null = null;
+    sources.push({
+      id: 1,
+      name: 'Plate 1',
+      text: async () => {
+        const decoded = await readBgcode(bytes, { onProgress: opts.onProgress });
+        pngThumb = pickPngThumbnail(decoded.thumbnails);
+        return decoded.text;
+      },
+      thumb: async () => (pngThumb ? new Blob([pngThumb.bytes as BlobPart], { type: 'image/png' }) : null),
+    });
+  } else if (isZip(bytes)) {
     const zip = await JSZip.loadAsync(bytes);
     const names = Object.keys(zip.files).filter((n) => /\.gcode$/i.test(n)).sort();
     if (!names.length) throw new Error('This archive holds no G-code. Slice it and export the plate sliced file.');
@@ -88,7 +105,10 @@ export async function parseGcode(
         id,
         name: `Plate ${id}`,
         text: () => zip.file(name)!.async('string'),
-        thumb: zip.file(name.replace(/\.gcode$/i, '.png')),
+        thumb: (() => {
+          const f = zip.file(name.replace(/\.gcode$/i, '.png'));
+          return f ? () => f.async('blob') : null;
+        })(),
       });
     }
   } else {
@@ -106,6 +126,7 @@ export async function parseGcode(
     if (!read.segments.count) continue;
     if (!colours.length) colours = read.colours;
     if (!printInfo) printInfo = read.info;
+    if (binary && printInfo) printInfo.binary = true;
     opts.onProgress?.(`Building beads for ${src.name.toLowerCase()}`);
     const { chunks, stats } = buildBeadChunks(read.segments, read.filamentDiameter, opts, `plate${src.id}`);
     if (!chunks.length) continue;
@@ -116,7 +137,8 @@ export async function parseGcode(
     let thumbnailUrl: string | null = null;
     if (src.thumb && typeof Blob !== 'undefined' && typeof URL?.createObjectURL === 'function') {
       try {
-        thumbnailUrl = URL.createObjectURL(await src.thumb.async('blob'));
+        const blob = await src.thumb();
+        if (blob) thumbnailUrl = URL.createObjectURL(blob);
       } catch { /* no thumb */ }
     }
     plates.push({

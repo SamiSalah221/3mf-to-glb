@@ -91,6 +91,8 @@ export interface ParseResult {
     layerHeightMm?: number;
     layers?: number;
     estimatedTime?: string;
+    /** The file was Prusa binary G-code (.bgcode). */
+    binary?: boolean;
     /**
      * Set when a face budget reduced the on-screen bead detail, e.g.
      * "reduced detail (0.05 mm, 4-sided beads)". Export re-sweeps at full
