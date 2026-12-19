@@ -69,6 +69,7 @@ export function UploadScreen() {
     accept: {
       'application/vnd.ms-package.3dmanufacturing-3dmodel+xml': ['.3mf'],
       'text/x-gcode': ['.gcode'],
+      'application/x-bgcode': ['.bgcode'],
     },
     multiple: true,
     maxFiles: 2,
@@ -93,7 +94,7 @@ export function UploadScreen() {
             Pull a proof before you pull the filament.
           </h1>
           <p className="m-0 text-[17px] lg:text-[18px] leading-relaxed text-tx2 max-w-[600px]">
-            Drop the design .3mf, its sliced .gcode, or both. Colors come straight from the slicer; the
+            Drop the design .3mf, its sliced .gcode or .bgcode, or both. Colors come straight from the slicer; the
             G-code shows every layer line the printer will lay down.
           </p>
 
@@ -103,13 +104,13 @@ export function UploadScreen() {
               isDragActive ? 'border-accent bg-panel3' : 'border-line3 bg-panel2'
             }`}
           >
-            <input {...getInputProps()} aria-label="Choose a .3mf, a .gcode, or both" />
+            <input {...getInputProps()} aria-label="Choose a .3mf, a .gcode or .bgcode, or both" />
             <svg width="40" height="40" viewBox="0 0 40 40" fill="none" stroke="currentColor" strokeWidth="1.5" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true" className="text-tx">
               <path d="M20 26V8M13 15l7-7 7 7" />
               <path d="M6 26v6h28v-6" />
             </svg>
             <span className="text-[20px] font-semibold">{isDragActive ? 'Drop to open' : 'Drop files here'}</span>
-            <span className="font-mono text-[13px] text-tx2">.3mf · .gcode · .gcode.3mf — one or both</span>
+            <span className="font-mono text-[13px] text-tx2">.3mf · .gcode · .bgcode · .gcode.3mf: one or both</span>
           </div>
 
           <div className="flex flex-wrap gap-3 items-center">
