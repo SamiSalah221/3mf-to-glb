@@ -973,7 +973,7 @@ function pushFace(groups: Map<number, number[]>, state: number, a: number, b: nu
  *
  * Measured exact-decode face counts (all fit the budget except owl, which takes
  * the fallback): "2 белых масштаб 95" body 1.08M, owl 18.74M (-> ~1.0M fallback),
- * hijri-calendar 1.12M, kuwait 0.17M, sea 0.24M.
+ * kuwait 0.17M, sea 0.24M.
  */
 const PAINT_MIN_FEATURE_FRACTION = 0.004;
 

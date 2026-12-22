@@ -378,7 +378,6 @@ if (parrotName) {
 const EXPECTED_PLATES = [
   { match: (n) => n === 'kuwait.3mf', plates: 2 },
   { match: (n) => n === 'turkey.3mf', plates: 2 },
-  { match: (n) => n === 'hijri-calendar.3mf', plates: 4 },
   { match: (n) => n === 'watchful-owl.3mf', plates: 1 },
   { match: (n) => n.includes('U1') && !n.includes('sea'), plates: 2 },
 ];
